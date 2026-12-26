@@ -3,82 +3,112 @@
 import { readFile, readdir, stat } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 
-const REQUIRED_TOP_LEVEL = [
-  "pnpk_version",
-  "packet_type",
-  "service",
-  "created_at",
-  "sentinel",
-  "execution"
-];
+// SKYGRID Protocol (skygrid-protocol.net) · offline evidence only.
+// Compile just the vocabulary used by the two trusted repository schemas.
+// Never resolve a URI from a packet or fetch a remote schema.
+const types = {
+  object: v => v !== null && typeof v === "object" && !Array.isArray(v),
+  array: Array.isArray,
+  string: v => typeof v === "string",
+  boolean: v => typeof v === "boolean",
+  integer: Number.isSafeInteger
+};
 
-const ALLOWED_SENTINEL_DECISIONS = new Set([
-  "ready",
-  "allowed",
-  "blocked",
-  "pending",
-  "unsafe"
+function validDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value + "T00:00:00Z");
+  return Number.isFinite(date.getTime()) && date.toISOString().startsWith(value);
+}
+
+const formats = {
+  date: validDate,
+  "date-time": value => validDate(value.slice(0, 10)) &&
+    /^[Tt]([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value.slice(10))
+};
+
+const keywords = new Set([
+  "$schema", "$id", "title", "description", "default", "$ref", "type",
+  "required", "properties", "additionalProperties", "enum", "const", "format",
+  "minLength", "minItems", "uniqueItems", "items", "allOf", "if", "then"
 ]);
 
-function assert(condition, message, errors) {
-  if (!condition) errors.push(message);
+function compile(schema, financial) {
+  if (!types.object(schema) || Object.keys(schema).some(k => !keywords.has(k)) ||
+      ("type" in schema && !Object.hasOwn(types, schema.type)) ||
+      ("format" in schema && !Object.hasOwn(formats, schema.format)) ||
+      ("additionalProperties" in schema && typeof schema.additionalProperties !== "boolean")) {
+    throw new Error("Unsupported PNPK schema");
+  }
+  const sub = child => compile(child, financial);
+  const rules = (schema.allOf ?? []).map(sub);
+  if ("$ref" in schema) {
+    if (!financial || schema.$ref !== "../extensions/financial-request.schema.json") {
+      throw new Error("Unsupported PNPK reference");
+    }
+    rules.push(financial);
+  }
+  const fields = new Map(Object.entries(schema.properties ?? {}).map(([k, s]) => [k, sub(s)]));
+  const item = "items" in schema && sub(schema.items);
+  const condition = "if" in schema && sub(schema.if);
+  const consequent = "then" in schema && sub(schema.then);
+
+  return (v, path, errors) => {
+    const fail = reason => errors.push(path + " " + reason);
+    if (schema.type && !types[schema.type](v)) return fail("must be " + schema.type);
+    if ("const" in schema && v !== schema.const) fail("must equal " + JSON.stringify(schema.const));
+    if (schema.enum && !schema.enum.includes(v)) fail("is outside the allowed values");
+    if (typeof v === "string") {
+      if (schema.format && !formats[schema.format](v)) fail("invalid " + schema.format);
+      if (schema.minLength && [...v].length < schema.minLength) fail("too short");
+    }
+    if (Array.isArray(v)) {
+      if (v.length < schema.minItems) fail("too few entries");
+      // Only scalar string enums use uniqueItems in this profile.
+      if (schema.uniqueItems && new Set(v).size !== v.length) fail("duplicate entries");
+      if (item) v.forEach((entry, i) => item(entry, path + "[" + i + "]", errors));
+    }
+    if (types.object(v)) {
+      for (const k of schema.required ?? []) {
+        if (!Object.hasOwn(v, k)) errors.push(path + "." + k + " is required");
+      }
+      if (schema.additionalProperties === false && Object.keys(v).some(k => !fields.has(k))) {
+        fail("has unsupported properties");
+      }
+      for (const [k, check] of fields) {
+        if (Object.hasOwn(v, k)) check(v[k], path + "." + k, errors);
+      }
+    }
+    for (const rule of rules) rule(v, path, errors);
+    if (condition) {
+      const mismatch = [];
+      condition(v, path, mismatch);
+      if (!mismatch.length && consequent) consequent(v, path, errors);
+    }
+  };
 }
+
+async function loadSchema(path) {
+  return JSON.parse(await readFile(new URL(path, import.meta.url), "utf8"));
+}
+
+const financial = compile(await loadSchema("../extensions/financial-request.schema.json"));
+const check = compile(await loadSchema("../schema/pnpk.schema.json"), financial);
 
 function validatePacket(packet, filePath) {
   const errors = [];
-
-  assert(packet && typeof packet === "object" && !Array.isArray(packet), "root must be an object", errors);
-  for (const key of REQUIRED_TOP_LEVEL) {
-    assert(Object.hasOwn(packet, key), `missing required field: ${key}`, errors);
+  check(packet, "packet", errors);
+  // Operational restrictions beyond schema shape. PASS grants no authority.
+  if (packet?.execution?.production_failover_triggered === true) {
+    errors.push("production failover must not be triggered by a PNPK packet");
   }
-
-  assert(typeof packet.pnpk_version === "string", "pnpk_version must be a string", errors);
-  assert(typeof packet.packet_type === "string", "packet_type must be a string", errors);
-  assert(typeof packet.service === "string", "service must be a string", errors);
-  assert(!Number.isNaN(Date.parse(packet.created_at)), "created_at must be an ISO-compatible date-time", errors);
-
-  const sentinel = packet.sentinel ?? {};
-  assert(typeof sentinel === "object" && !Array.isArray(sentinel), "sentinel must be an object", errors);
-  assert(ALLOWED_SENTINEL_DECISIONS.has(sentinel.decision), "sentinel.decision is invalid", errors);
-
-  const execution = packet.execution ?? {};
-  assert(typeof execution === "object" && !Array.isArray(execution), "execution must be an object", errors);
-  assert(execution.executable === false, "execution.executable must be false", errors);
-  assert(execution.payments_executed === false, "execution.payments_executed must be false", errors);
-  assert(execution.devices_activated === false, "execution.devices_activated must be false", errors);
-  assert(execution.private_data_moved === false, "execution.private_data_moved must be false", errors);
-  assert(execution.production_failover_triggered !== true, "production failover must not be triggered by a PNPK packet", errors);
-
-  if (packet.financial_request) {
-    validateFinancialRequest(packet.financial_request, errors);
+  const request = packet?.financial_request;
+  if (request?.request_type === "legal_process_review") {
+    for (const key of ["court_or_agency", "case_or_reference"]) {
+      const value = request.legal_process?.[key];
+      if (typeof value === "string" && !value.trim()) errors.push("legal_process." + key + " is blank");
+    }
   }
-
   return { filePath, errors };
-}
-
-function validateFinancialRequest(financial, errors) {
-  assert(financial && typeof financial === "object" && !Array.isArray(financial), "financial_request must be an object", errors);
-  assert(["account_holder_request", "bank_request", "legal_process_review"].includes(financial.request_type), "financial_request.request_type is invalid", errors);
-  assert(financial.execution_authority === "none", "financial_request.execution_authority must be none", errors);
-  assert(financial.funds_movement_requested === false, "financial_request.funds_movement_requested must be false", errors);
-  assert(typeof financial.jurisdiction === "string" && financial.jurisdiction.length > 0, "financial_request.jurisdiction is required", errors);
-
-  const authorization = financial.authorization ?? {};
-  assert(typeof authorization.status === "string", "financial_request.authorization.status is required", errors);
-  assert(["verified", "pending", "rejected", "not_applicable"].includes(authorization.status), "financial_request.authorization.status is invalid", errors);
-
-  if (financial.request_type === "account_holder_request") {
-    assert(authorization.status === "verified", "account-holder requests require verified authorization", errors);
-  }
-
-  if (financial.request_type === "legal_process_review") {
-    const legal = financial.legal_process ?? {};
-    assert(legal.document_present === true, "legal process review requires document_present=true", errors);
-    assert(typeof legal.court_or_agency === "string" && legal.court_or_agency.length > 0, "legal process review requires court_or_agency", errors);
-    assert(typeof legal.case_or_reference === "string" && legal.case_or_reference.length > 0, "legal process review requires case_or_reference", errors);
-    assert(legal.validity_status === "verified", "legal process must be independently verified", errors);
-    assert(legal.exemptions_reviewed === true, "legal exemptions must be reviewed", errors);
-  }
 }
 
 async function collectPnpkFiles(inputPath) {
@@ -122,10 +152,10 @@ async function main() {
         console.error(`FAIL ${file}`);
         for (const error of errors) console.error(`  - ${error}`);
       }
-    } catch (error) {
+    } catch {
       failures += 1;
       console.error(`FAIL ${file}`);
-      console.error(`  - ${error.message}`);
+      console.error("  - unreadable or invalid JSON packet");
     }
   }
 
