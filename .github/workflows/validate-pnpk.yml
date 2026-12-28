@@ -3,6 +3,7 @@ name: Validate PNPK packets
 on:
   push:
     paths:
+      - ".pre-commit-config.yaml"
       - "**/*.pnpk"
       - "scripts/validate-pnpk.mjs"
       - "tests/validate-pnpk.test.mjs"
@@ -11,6 +12,7 @@ on:
       - ".github/workflows/validate-pnpk.yml"
   pull_request:
     paths:
+      - ".pre-commit-config.yaml"
       - "**/*.pnpk"
       - "scripts/validate-pnpk.mjs"
       - "tests/validate-pnpk.test.mjs"
