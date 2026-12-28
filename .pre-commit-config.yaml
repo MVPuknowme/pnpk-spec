@@ -1,0 +1,12 @@
+# SKYGRID Protocol (skygrid-protocol.net): JSON syntax only.
+# The Validate PNPK packets workflow separately enforces packet schemas.
+repos:
+  - repo: local
+    hooks:
+      - id: pnpk-json-syntax
+        name: Check PNPK and schema JSON syntax
+        language: python
+        entry: >-
+          python -c 'import json, pathlib, sys; [json.loads(pathlib.Path(p).read_text(encoding="utf-8")) for p in sys.argv[1:]]'
+        types: [file]
+        files: '\.(?:pnpk|json)$'
